@@ -23,10 +23,10 @@ class AddMeetingAdminTests(TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def test_add_form_defaults_to_my_email(self):
+    def test_add_form(self):
         page = self.client.get("/admin/meetings/meeting/add/")
         self.assertEqual(page.status_code, 200)
-        self.assertContains(page, "admin@sabahhub.com")
+        self.assertContains(page, "təşkil edənə avtomatik gedir")
         self.assertContains(page, "SABAH.OS: dev")
 
     def test_add_now(self):
@@ -41,7 +41,7 @@ class AddMeetingAdminTests(TestCase):
         self.assertEqual(meeting.meeting_url, "https://meet.google.com/abc-defg-hij")
         self.assertEqual(meeting.recipients, ["admin@sabahhub.com", "me@gmail.com"])
         self.assertEqual(meeting.client, "dev")
-        self.assertEqual(meeting.organizer_email, "admin@sabahhub.com")
+        self.assertEqual(meeting.organizer_email, "")  # not the admin: the calendar's organiser, once found
         self.assertEqual(meeting.status, Meeting.Status.SCHEDULED)
         self.assertEqual(meeting.bot_id, "bot_1")
         self.assertNotIn("join_at", self.attendee.created[0])  # no start → joins right away
@@ -81,3 +81,22 @@ class AddMeetingAdminTests(TestCase):
         meeting.refresh_from_db()
         self.assertEqual(meeting.recipients, ["a@sabahhub.com", "b@sabahhub.com"])
         self.assertEqual(meeting.title, "New")
+
+    def test_add_finds_the_calendar_organiser(self):
+        answer = {"found": True, "title": "Board meeting", "organizer": {"email": "boss@sabahhub.com", "name": "Boss"},
+                  "invitees": [{"email": "boss@sabahhub.com", "name": "Boss"}], "event_ids": [42]}
+        with mock.patch("meetings.calendar_lookup.lookup", return_value=("prod", answer)) as lookup:
+            response = self.client.post("/admin/meetings/meeting/add/", {
+                "meeting_url": "https://meet.google.com/abc-defg-hij", "recipients_text": "", "client_name": "",
+            }, follow=True)
+        meeting = Meeting.objects.get()
+        self.assertEqual(lookup.call_args.args[0], "https://meet.google.com/abc-defg-hij")
+        self.assertEqual((meeting.organizer_email, meeting.client, meeting.source_event_ids), ("boss@sabahhub.com", "prod", [42]))
+        self.assertEqual(meeting.title, "Board meeting")
+        self.assertContains(response, "Təşkilatçı calendar-dan tapıldı: boss@sabahhub.com")
+
+    def test_add_without_a_calendar_event_says_so(self):
+        response = self.client.post("/admin/meetings/meeting/add/", {
+            "meeting_url": "https://meet.google.com/abc-defg-hij", "recipients_text": "", "client_name": "",
+        }, follow=True)
+        self.assertContains(response, "bu Meet linki ilə görüş tapılmadı")

@@ -322,17 +322,20 @@ Google Calendar-dan import edilmiş tədbirdə də düyməni açmaq olar. Onun M
   və tam transkriptə link verir. Kimə gedəcəyini `MEETBOT_EMAIL_TO` təyin edir: `organizer` (default), `invitees` (bütün iştirakçılar) və ya `none`.
   `MEETBOT_EMAIL_ALLOWED_DOMAINS=sabahhub.com` daxili qeydlərin kənar qonaqlara getməsinin qarşısını alır.
   Görüşün öz alıcıları (`recipients` — admin formasında və ya API-də yazılan ünvanlar) domen məhdudiyyətinə düşmür.
-  Heç kim məlum deyilsə (məs. Attendee dashboard-dan başladılan bot) qeydlər `MEETBOT_FALLBACK_EMAILS`-ə gedir.
+  Əl ilə başladılan bot (Attendee dashboard, admin) üçün meetbot Meet linkini SABAH.OS calendar-ında axtarır
+  (`MEETBOT_BACKEND_URL_<ENV>` + `MEETBOT_TOKEN_<ENV>` ilə `GET /api/v1/calendar/notetaker/lookup/`) və qeydləri o görüşün
+  **təşkilatçısına** göndərir; görüş həm də onun «Meeting notes» səhifəsində görünür. Calendar-da tapılmasa və alıcı yoxdursa
+  qeydlər `MEETBOT_FALLBACK_EMAILS`-ə gedir.
   Göndərilə bilməyəndə səbəb görüşün `status_detail` / `last_error`-unda görünür (əvvəllər səssiz keçirdi).
 - **SABAH.OS** — tədbirin popup-ında botun statusu görünür: "joins at 14:59", "in the meeting", "notes are ready".
   Görüş bitəndən sonra "Show notes" ilə qeydlər açılır. Bütün qeydlər **«Meeting notes»** səhifəsindədir (`/meeting-notes`):
   axtarış, qeydlər, transkript. Hər kəs yalnız iştirak etdiyi (təşkilatçı, dəvətli, alıcı, və ya tədbiri olan) görüşləri görür.
 - **Admin panel** `https://meetbot.sabahos.com/admin/`: bütün mühitlərin görüşləri (`client` sütunu: prod/dev), status, xülasə, tam transkript.
-  **Add meeting**: Meet linki + vaxt (boş = indi) + xülasə kimə getsin (default: sizin admin e-poçtunuz) + hansı SABAH.OS
-  mühitinin «Meeting notes» səhifəsində görünsün. Əmrlər: "Xülasəni yenidən hazırla", "Xülasəni yenidən e-poçtla göndər", "Botu dayandır".
+  **Add meeting**: Meet linki + vaxt (boş = indi). Təşkilatçı calendar-dan avtomatik tapılır; istəsəniz əlavə alıcılar
+  və mühit (boş = görüşün calendar-da tapıldığı mühit). Əmrlər: "Xülasəni yenidən hazırla", "Xülasəni yenidən e-poçtla göndər", "Botu dayandır".
 - **Attendee dashboard-dan başladılan botlar** (`attendee.sabahos.com`) worker tərəfindən dəqiqədə bir götürülür
-  (`MEETBOT_ADOPT_DASHBOARD_BOTS=true`), sonu izlənir, xülasə olunur, `MEETBOT_FALLBACK_EMAILS`-ə göndərilir və
-  `MEETBOT_DASHBOARD_CLIENT` mühitinin «Meeting notes» səhifəsində görünür. Amma onların transkripsiyasını dashboard-dakı
+  (`MEETBOT_ADOPT_DASHBOARD_BOTS=true`), sonu izlənir, xülasə olunur və calendar-dakı təşkilatçıya göndərilir
+  (tapılmasa `MEETBOT_FALLBACK_EMAILS`-ə; o halda `MEETBOT_DASHBOARD_CLIENT` mühitinin «Meeting notes» səhifəsində görünür). Amma onların transkripsiyasını dashboard-dakı
   seçim təyin edir — keyfiyyət üçün botu admin paneldəki **Add meeting** ilə əlavə edin.
 - **Webhook.** `MEETBOT_RESULT_WEBHOOK_URL` göstərilsə, hər hazır xülasə JSON kimi POST olunur.
   Başlıq `X-Meetbot-Signature: sha256=<HMAC(MEETBOT_RESULT_WEBHOOK_SECRET, body)>`-dir.

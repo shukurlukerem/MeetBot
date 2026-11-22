@@ -10,6 +10,7 @@ from django.conf import settings
 from django.utils import timezone
 
 from . import mailer
+from .calendar_lookup import enrich_from_calendar
 from .serializers import meeting_to_dict
 from .summarizer import render_html
 
@@ -107,6 +108,8 @@ def post_result_webhook(meeting):
 
 def deliver(meeting):
     """Best effort: a delivery failure is logged on the meeting, the summary itself stays DONE."""
+    # A bot started by hand: the notes go to whoever organised the meeting in the SABAH.OS calendar.
+    enrich_from_calendar(meeting)
     errors = []
     for name, fn in (("email", send_summary_email), ("webhook", post_result_webhook)):
         try:

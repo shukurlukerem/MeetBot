@@ -164,6 +164,16 @@ def _api_clients():
     return clients
 
 
+def _backends():
+    """`MEETBOT_BACKEND_URL_<NAME>=https://api…` → {"name": url}: each SABAH.OS API, asked who organised
+    a Meet a bot was started in by hand. Uses that environment's MEETBOT_TOKEN_<NAME>."""
+    backends = {}
+    for key, value in os.environ.items():
+        if key.startswith("MEETBOT_BACKEND_URL_") and value.strip():
+            backends[key[len("MEETBOT_BACKEND_URL_"):].lower()] = value.strip().rstrip("/")
+    return backends
+
+
 MEETBOT = {
     # Admin token for our own REST API (Authorization: Bearer <token>): sees every client.
     "API_TOKEN": env("MEETBOT_API_TOKEN"),
@@ -171,6 +181,8 @@ MEETBOT = {
     # and only ever sees its own meetings — one Meetbot serves them all.
     "API_CLIENTS": _api_clients(),
     "PUBLIC_URL": env("MEETBOT_PUBLIC_URL").rstrip("/"),
+    # SABAH.OS APIs (prod: https://api.sabahos.com, dev: https://api-dev.sabahos.com), for the organiser lookup.
+    "BACKENDS": _backends(),
     # Attendee engine
     "ATTENDEE_API_URL": env("ATTENDEE_API_URL", "http://attendee-app:8000").rstrip("/"),
     "ATTENDEE_API_KEY": env("ATTENDEE_API_KEY"),

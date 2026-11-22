@@ -12,6 +12,7 @@ from django.utils.dateparse import parse_datetime
 
 from . import delivery, summarizer
 from .attendee import AttendeeClient, AttendeeError
+from .calendar_lookup import ADOPTED_TITLE, enrich_from_calendar
 from .calendar_source import normalize_meet_url
 from .models import Meeting, Utterance
 from .scheduling import STATE_FIELDS, apply_bot_state, backoff, schedule_bot
@@ -255,7 +256,8 @@ def adopt_dashboard_bots(now=None, client=None):
     """Pick up bots started by hand in the Attendee dashboard, so their calls get notes and mail too.
 
     They carry no `meetbot_meeting` metadata and no webhook of ours: `reconcile_bots` follows
-    them by polling, and the summary goes to MEETBOT_FALLBACK_EMAILS.
+    them by polling. The SABAH.OS calendar names the organiser (calendar_lookup); without a
+    calendar event the summary goes to MEETBOT_FALLBACK_EMAILS.
     """
     conf = settings.MEETBOT
     if not conf["ADOPT_DASHBOARD_BOTS"]:
@@ -277,7 +279,7 @@ def adopt_dashboard_bots(now=None, client=None):
             dedup_key=hashlib.sha256(f"attendee-bot|{bot_id}".encode()).hexdigest(),
             source=Meeting.Source.ATTENDEE,
             client=conf["DASHBOARD_CLIENT"],
-            title="Meeting (Attendee dashboard)",
+            title=ADOPTED_TITLE,
             meeting_url=normalize_meet_url(url) if url.startswith("https://meet.google.com/") else url[:500],
             start=start,
             recipients=list(conf["FALLBACK_EMAILS"]),
@@ -293,6 +295,8 @@ def adopt_dashboard_bots(now=None, client=None):
         except IntegrityError:
             continue  # adopted by another worker a moment ago
         logger.info("Adopted Attendee dashboard bot %s (%s) as meeting %s", bot_id, url, meeting.uid)
+        # Whoever organised it in the SABAH.OS calendar gets the notes (and sees it under Meeting notes).
+        enrich_from_calendar(meeting)
         adopted.append(meeting)
     return adopted
 

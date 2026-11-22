@@ -5,6 +5,7 @@ from django.db.models import Count
 from django.utils import timezone
 from django.utils.html import format_html
 
+from .calendar_lookup import enrich_from_calendar
 from .delivery import resend_email
 from .models import Meeting
 from .pipeline import queue_resummarize
@@ -28,12 +29,15 @@ class MeetingForm(forms.ModelForm):
         label="Xülasə kimə göndərilsin",
         required=False,
         widget=forms.Textarea(attrs={"rows": 2, "cols": 60}),
-        help_text="E-poçt ünvanları, vergül və ya sətirlə ayrılmış. Boş qalsa: MEETBOT_FALLBACK_EMAILS.",
+        help_text=(
+            "Xülasə SABAH.OS calendar-ında bu Meet-i təşkil edənə avtomatik gedir. Burada yalnız əlavə alıcılar "
+            "(vergül və ya sətirlə). Calendar-da tapılmasa və burası boş olsa: MEETBOT_FALLBACK_EMAILS."
+        ),
     )
     client_name = forms.ChoiceField(
         label="SABAH.OS mühiti",
         required=False,
-        help_text="Xülasə həmin SABAH.OS-un «Meeting notes» səhifəsində alıcılara görünür.",
+        help_text="Boş qalsa: görüşün calendar-da tapıldığı mühit. Xülasə həmin SABAH.OS-un «Meeting notes» səhifəsində görünür.",
     )
 
     class Meta:
@@ -152,8 +156,7 @@ class MeetingAdmin(admin.ModelAdmin):
 
     def get_changeform_initial_data(self, request):
         initial = super().get_changeform_initial_data(request)
-        initial.setdefault("recipients_text", request.user.email or "")
-        initial.setdefault("client_name", settings.MEETBOT["DASHBOARD_CLIENT"])
+        initial.setdefault("client_name", "")
         return initial
 
     def save_model(self, request, obj, form, change):
@@ -168,10 +171,21 @@ class MeetingAdmin(admin.ModelAdmin):
             title=data.get("title") or "",
             start=data["start"],
             end=data.get("end"),
-            organizer_email=request.user.email or "",
             client_name=data.get("client_name") or "",
             recipients=data.get("recipients_text") or [],
         )
+        if created and enrich_from_calendar(meeting):
+            self.message_user(
+                request, f"Təşkilatçı calendar-dan tapıldı: {meeting.organizer_email} — xülasə ona gedəcək.", messages.SUCCESS
+            )
+        elif created and not meeting.organizer_email:
+            self.message_user(
+                request,
+                "SABAH.OS calendar-ında bu Meet linki ilə görüş tapılmadı (və ya MEETBOT_BACKEND_URL_* qurulmayıb): "
+                "xülasə yuxarıdakı alıcılara, onlar yoxdursa MEETBOT_FALLBACK_EMAILS-ə gedəcək. "
+                "Görüş bitəndə bir də yoxlanacaq.",
+                messages.WARNING,
+            )
         obj.__dict__.update({k: v for k, v in meeting.__dict__.items() if k != "_state"})
         obj._state.adding = False
         obj._state.db = meeting._state.db
