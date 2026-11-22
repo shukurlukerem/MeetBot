@@ -19,7 +19,7 @@ RECONCILE_EVERY = 60
 
 
 class Command(BaseCommand):
-    help = "Runs the Meetbot worker loop (calendar sync, summarization, bot reconciliation)."
+    help = "Runs the Meetbot worker loop (calendar sync, bots, dashboard bots, summarization, reconciliation)."
 
     def add_arguments(self, parser):
         parser.add_argument("--once", action="store_true", help="Run every job once and exit (for cron or debugging).")
@@ -57,6 +57,9 @@ class Command(BaseCommand):
             self._safely("schedule due bots", pipeline.schedule_due)
             if now_mono - last_reconcile >= RECONCILE_EVERY or options["once"]:
                 last_reconcile = now_mono
+                adopted = self._safely("adopt dashboard bots", pipeline.adopt_dashboard_bots) or []
+                for meeting in adopted:
+                    logger.info("Attendee dashboard bot %s → meeting %s", meeting.bot_id, meeting.uid)
                 self._safely("reconcile", pipeline.reconcile_bots)
             done = self._safely("summaries", pipeline.process_due_meetings) or []
             for meeting in done:

@@ -44,13 +44,14 @@ def make_meeting(start, **kw):
 
 @meetbot()
 class BotPayloadTests(TestCase):
-    def test_defaults_use_gladia_with_code_switching(self):
+    def test_defaults_use_our_own_whisper_stt(self):
         meeting = make_meeting(timezone.now() + timedelta(hours=1))
         join_at = meeting.start - timedelta(seconds=60)
         payload = build_bot_payload(meeting, join_at)
 
+        # Attendee's custom_async_v2 → the stt service; the meeting id lets it learn the meeting's language mix.
         self.assertEqual(payload["transcription_settings"], {
-            "gladia": {"model": "solaria-1", "language_config": {"languages": ["az", "ru", "en"], "code_switching": True}}
+            "custom_async_v2": {"form_data": {"languages": "az,ru,en", "session": str(meeting.uid)}}
         })
         self.assertEqual(payload["recording_settings"], {"format": "none"})
         self.assertEqual(payload["metadata"], {"meetbot_meeting": str(meeting.uid)})
@@ -76,7 +77,20 @@ class TranscriptionPresetTests(SimpleTestCase):
         conf = {**settings.MEETBOT, "TRANSCRIPTION_PROVIDER": provider, "LANGUAGES": list(languages), "TRANSCRIPTION_SETTINGS": None}
         return transcription_settings(conf)
 
+    def test_whisper_sends_token_and_hotwords(self):
+        conf = {**settings.MEETBOT, "TRANSCRIPTION_PROVIDER": "whisper", "LANGUAGES": ["az", "ru"], "TRANSCRIPTION_SETTINGS": None,
+                "STT_TOKEN": "stt-secret", "STT_HOTWORDS": "SABAH.OS, Kanban"}
+        self.assertEqual(transcription_settings(conf), {
+            "custom_async_v2": {
+                "headers": {"Authorization": "Bearer stt-secret"},
+                "form_data": {"languages": "az,ru", "hotwords": "SABAH.OS, Kanban"},
+            }
+        })
+
     def test_presets(self):
+        self.assertEqual(self.preset("gladia"), {
+            "gladia": {"model": "solaria-1", "language_config": {"languages": ["az", "ru", "en"], "code_switching": True}}
+        })
         self.assertEqual(self.preset("elevenlabs"), {"elevenlabs": {"model_id": "scribe_v2"}})
         self.assertEqual(self.preset("elevenlabs", ["ru"]), {"elevenlabs": {"model_id": "scribe_v2", "language_code": "rus"}})
         openai = self.preset("openai")["openai"]

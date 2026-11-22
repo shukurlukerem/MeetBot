@@ -1,7 +1,10 @@
 # SABAH Meetbot — self-hosted Google Meet notetaker.
 #
-#   Attendee engine (open source, ELv2): joins Meet with headless Chrome and captures captions
+#   Attendee engine (open source, ELv2): joins Meet with headless Chrome, records each participant's audio
+#   stt (ours, open-source Whisper):     that audio → text, Azerbaijani/Russian/English mixed (./stt)
 #   meetbot bridge (ours):               SABAH.OS calendar → bots → transcript → Claude summary
+#
+# GPU server: docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d
 #
 # First run: ./scripts/bootstrap.sh   (generates secrets, builds, migrates, creates API keys)
 # Ports are bound to 127.0.0.1 only — nginx (deploy/nginx/meetbot.sabahos.com.conf) sits in front.
@@ -38,7 +41,12 @@ x-attendee-env: &attendee-env
   ATTENDEE_LOG_LEVEL: ${ATTENDEE_LOG_LEVEL:-INFO}
   # Every light task goes to the `light` queue, so a busy bot worker never delays webhooks or
   # captions processing. Only `run_bot` stays on the default `celery` queue (bot workers).
-  PROCESS_UTTERANCE_CELERY_QUEUE: light
+  # Speech-to-text has its own queue: a slow transcription never holds up a webhook.
+  PROCESS_UTTERANCE_CELERY_QUEUE: transcription
+  # Our STT service (provider "whisper" → Attendee's custom_async_v2). Generous timeout: on CPU an
+  # utterance can wait in the stt queue behind others.
+  CUSTOM_ASYNC_TRANSCRIPTION_URL: http://stt:8000/transcribe
+  CUSTOM_ASYNC_TRANSCRIPTION_TIMEOUT: ${STT_TIMEOUT_SECONDS:-900}
   PROCESS_ASYNC_TRANSCRIPTION_CELERY_QUEUE: light
   SYNC_CALENDAR_CELERY_QUEUE: light
   LAUNCH_SCHEDULED_BOT_CELERY_QUEUE: light
@@ -104,6 +112,13 @@ services:
     entrypoint: []
     command: celery -A attendee worker -l INFO -Q light --concurrency=4 -n light@%h
 
+  # Sends each utterance to the stt service and waits for its text. More slots than STT_CONCURRENCY,
+  # so the stt queue stays full; the extra requests simply wait there.
+  attendee-worker-transcription:
+    <<: *attendee
+    entrypoint: []
+    command: celery -A attendee worker -l INFO -Q transcription --concurrency=${ATTENDEE_TRANSCRIPTION_WORKERS:-4} -n transcription@%h
+
   # One container = one bot at a time (own PulseAudio, own Chrome). Scale with ATTENDEE_BOT_WORKERS
   # to the number of meetings that can run at the same moment. Each needs ~1 CPU and 1.5-2 GB RAM.
   attendee-worker-bot:
@@ -156,6 +171,30 @@ services:
       meetbot-web:
         condition: service_healthy
 
+  # --- Speech-to-text (ours) ----------------------------------------------------
+  # Open-source Whisper via faster-whisper. Internal only (no published port). The first start
+  # downloads the model (~3 GB for large-v3) into the stt-models volume.
+  stt:
+    build:
+      context: ./stt
+    image: sabah-meetbot/stt:local
+    restart: unless-stopped
+    environment:
+      STT_MODEL: ${STT_MODEL:-large-v3}
+      STT_MODEL_AZ: ${STT_MODEL_AZ:-}
+      STT_MODEL_RU: ${STT_MODEL_RU:-}
+      STT_MODEL_EN: ${STT_MODEL_EN:-}
+      STT_DEVICE: ${STT_DEVICE:-auto}
+      STT_COMPUTE_TYPE: ${STT_COMPUTE_TYPE:-auto}
+      STT_CPU_THREADS: ${STT_CPU_THREADS:-0}
+      STT_CONCURRENCY: ${STT_CONCURRENCY:-1}
+      STT_LANGUAGES: ${MEETBOT_LANGUAGES:-az,ru,en}
+      STT_HOTWORDS: ${STT_HOTWORDS:-}
+      STT_TOKEN: ${STT_TOKEN:-}
+    volumes:
+      - stt-models:/models
+    networks: [meetbot]
+
   # --- Infrastructure -----------------------------------------------------------
   postgres:
     image: postgres:16-alpine
@@ -198,3 +237,4 @@ volumes:
   postgres:
   redis:
   seaweedfs:
+  stt-models:

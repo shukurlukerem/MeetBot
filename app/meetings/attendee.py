@@ -72,6 +72,21 @@ class AttendeeClient:
         data = self._request("GET", "bots", params={"deduplication_key": key}) or {}
         return data.get("results", data if isinstance(data, list) else [])
 
+    def list_bots(self, states=None, max_pages=20):
+        """Every bot of the project in these states (Attendee pages with a cursor, oldest first)."""
+        params = {"states": list(states)} if states else {}
+        bots, path = [], "bots"
+        for _ in range(max_pages):
+            data = self._request("GET", path, params=params) or {}
+            bots.extend(data.get("results", []))
+            next_url = data.get("next")
+            if not next_url:
+                break
+            # `next` is an absolute URL on Attendee's public domain; keep our base URL, take its query.
+            path = "bots?" + next_url.split("?", 1)[1] if "?" in next_url else "bots"
+            params = {}
+        return bots
+
     def delete_bot(self, bot_id):
         """Unschedule a bot. Attendee only allows this while it is still `scheduled`."""
         return self._request("DELETE", f"bots/{bot_id}")

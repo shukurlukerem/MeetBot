@@ -11,6 +11,7 @@ from datetime import timedelta
 
 from django.conf import settings
 from django.db import connection
+from django.db.models import Q
 from django.http import JsonResponse
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
@@ -89,8 +90,41 @@ def _get_meeting(request, uid):
         return None
 
 
+# How many of a client's latest meetings a per-person filter looks through.
+VISIBILITY_SCAN = 2000
+
+
+def _int_list(raw):
+    values = []
+    for part in (raw or "").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if not part.isdigit():
+            raise ValueError(part)
+        values.append(int(part))
+    return values
+
+
+def visible_to(meeting, email, event_ids):
+    """Whether someone with this email / these SABAH.OS events was in (or was sent) the meeting."""
+    if email:
+        people = {meeting.organizer_email.lower()}
+        people.update((i.get("email") or "").lower() for i in meeting.invitees or [] if isinstance(i, dict))
+        people.update((r or "").lower() for r in meeting.recipients or [])
+        if email in people:
+            return True
+    return bool(event_ids and event_ids.intersection(meeting.source_event_ids or []))
+
+
 @api_view(["GET", "POST"])
 def meetings(request):
+    """GET /api/meetings/ — newest first.
+
+    Filters: status=a,b · from/to (ISO start) · q (title/notes text) · sabah_event_id ·
+    for_email + event_ids=1,2 (meetings that person was in: invited, sent the notes, or on one of
+    those SABAH.OS events) · limit (≤200) + offset. `next_offset` is null on the last page.
+    """
     if request.method == "POST":
         return _create_meeting(request)
     qs = scoped(request)
@@ -106,19 +140,36 @@ def meetings(request):
         if end is None:
             return error("`to` must be an ISO 8601 datetime", 400)
         qs = qs.filter(start__lte=end)
+    if request.GET.get("q"):
+        term = request.GET["q"].strip()[:200]
+        qs = qs.filter(Q(title__icontains=term) | Q(summary_markdown__icontains=term))
+    try:
+        limit = max(1, min(int(request.GET.get("limit", 50)), 200))
+        offset = max(0, int(request.GET.get("offset", 0)))
+    except ValueError:
+        return error("`limit` and `offset` must be integers", 400)
+    qs = qs.order_by("-start", "-id")
     if request.GET.get("sabah_event_id"):
         try:
             event_id = int(request.GET["sabah_event_id"])
         except ValueError:
             return error("`sabah_event_id` must be an integer", 400)
         # JSON containment is Postgres-only; a Python filter keeps the endpoint portable and the list is small.
-        qs = [m for m in qs.order_by("-start")[:500] if event_id in (m.source_event_ids or [])]
-    try:
-        limit = max(1, min(int(request.GET.get("limit", 50)), 200))
-    except ValueError:
-        return error("`limit` must be an integer", 400)
-    rows = list(qs[:limit])
-    return JsonResponse({"results": [meeting_to_dict(m) for m in rows]})
+        qs = [m for m in qs[:500] if event_id in (m.source_event_ids or [])]
+    if "for_email" in request.GET or "event_ids" in request.GET:
+        email = request.GET.get("for_email", "").strip().lower()
+        try:
+            event_ids = set(_int_list(request.GET.get("event_ids")))
+        except ValueError:
+            return error("`event_ids` must be comma-separated integers", 400)
+        if not email and not event_ids:
+            return JsonResponse({"results": [], "next_offset": None})
+        qs = [m for m in qs[:VISIBILITY_SCAN] if visible_to(m, email, event_ids)]
+    page = list(qs[offset : offset + limit + 1])
+    more = len(page) > limit
+    return JsonResponse(
+        {"results": [meeting_to_dict(m) for m in page[:limit]], "next_offset": offset + limit if more else None}
+    )
 
 
 def _create_meeting(request):
@@ -139,6 +190,9 @@ def _create_meeting(request):
         for i in body.get("invitees") or []
         if isinstance(i, dict)
     ]
+    recipients = body.get("recipients") or []
+    if not isinstance(recipients, list) or not all(isinstance(r, str) for r in recipients):
+        return error("recipients must be a list of email addresses", 400)
     meeting, created = create_manual_meeting(
         url,
         title=body.get("title") or "",
@@ -147,6 +201,7 @@ def _create_meeting(request):
         invitees=invitees,
         organizer_email=body.get("organizer_email") or "",
         client_name=request.meetbot_client or "",
+        recipients=recipients[:50],
     )
     return JsonResponse(meeting_to_dict(meeting, include_summary=True), status=201 if created else 200)
 
@@ -266,10 +321,14 @@ def event_detail(request, event_id):
     return JsonResponse(meeting_to_dict(meeting, include_summary=True))
 
 
+# Bumped when SABAH.OS starts relying on something new here (3: event sync, per-person meeting lists).
+API_VERSION = 3
+
+
 def healthz(request):
     try:
         with connection.cursor() as cursor:
             cursor.execute("SELECT 1")
     except Exception:  # noqa: BLE001
-        return JsonResponse({"ok": False}, status=503)
-    return JsonResponse({"ok": True})
+        return JsonResponse({"ok": False, "api": API_VERSION}, status=503)
+    return JsonResponse({"ok": True, "api": API_VERSION})

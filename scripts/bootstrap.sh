@@ -44,10 +44,11 @@ ensure MEETBOT_SECRET_KEY "$(hex 32)"
 ensure MEETBOT_API_TOKEN "$(hex 24)"
 ensure MEETBOT_RESULT_WEBHOOK_SECRET "$(hex 24)"
 ensure SABAH_DB_PASSWORD "$(hex 20)"
+ensure STT_TOKEN "$(hex 24)"
 [ -n "$(get_env ATTENDEE_ADMIN_EMAIL)" ] || die "set ATTENDEE_ADMIN_EMAIL in .env (the Attendee dashboard login), then re-run"
 [ -n "$(get_env ANTHROPIC_API_KEY)" ] || echo "! ANTHROPIC_API_KEY is empty — bots will join and record, but summaries will fail until you set it" >&2
-provider="$(get_env MEETBOT_TRANSCRIPTION_PROVIDER)"; provider="${provider:-gladia}"
-if [ "$provider" != "captions" ]; then
+provider="$(get_env MEETBOT_TRANSCRIPTION_PROVIDER)"; provider="${provider:-whisper}"
+if [ "$provider" != "captions" ] && [ "$provider" != "whisper" ]; then
   provider_key="$(printf '%s' "$provider" | tr '[:lower:]' '[:upper:]')_API_KEY"
   [ -n "$(get_env "$provider_key")" ] || echo "! $provider_key is empty — bots will join, but no speech will be transcribed until you set it and run: make stt-keys" >&2
 fi

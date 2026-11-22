@@ -1,15 +1,18 @@
 """After the call: final transcript → Claude summary → delivery. Plus self-healing for missed webhooks."""
 
+import hashlib
 import logging
-from datetime import timedelta
+from datetime import UTC, timedelta
 
 from django.conf import settings
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.db.models import Q
 from django.utils import timezone
+from django.utils.dateparse import parse_datetime
 
 from . import delivery, summarizer
 from .attendee import AttendeeClient, AttendeeError
+from .calendar_source import normalize_meet_url
 from .models import Meeting, Utterance
 from .scheduling import STATE_FIELDS, apply_bot_state, backoff, schedule_bot
 
@@ -17,6 +20,25 @@ logger = logging.getLogger(__name__)
 
 STALE_SUMMARIZING = timedelta(minutes=20)
 POLL_IF_SILENT_FOR = timedelta(minutes=3)
+TRANSCRIPT_POLL = timedelta(seconds=30)
+# Bots a person started in the Attendee dashboard, picked up while they are still alive.
+LIVE_BOT_STATES = (
+    "ready",
+    "scheduled",
+    "staged",
+    "joining",
+    "waiting_room",
+    "joined_not_recording",
+    "joined_recording",
+    "joined_recording_paused",
+    "joined_recording_permission_denied",
+    "leaving",
+    "post_processing",
+)
+
+
+class TranscriptNotReady(Exception):
+    """Attendee is still turning the call's audio into text; summarise once it is done."""
 
 
 def store_transcript(meeting, entries):
@@ -55,9 +77,30 @@ def refresh_transcript(meeting, client):
         return 0
 
 
+def transcription_pending(meeting, client, now=None):
+    """True while Attendee is still transcribing this call, up to TRANSCRIPT_WAIT_MINUTES after it ended.
+
+    Captions arrive during the call, but speech-to-text (above all our own, on CPU) can finish
+    minutes after the bot left; summarising earlier would miss the end of the meeting.
+    """
+    now = now or timezone.now()
+    if not meeting.bot_id:
+        return False
+    ended = meeting.left_at or meeting.updated_at or now
+    if now - ended > timedelta(minutes=settings.MEETBOT["TRANSCRIPT_WAIT_MINUTES"]):
+        return False
+    try:
+        bot = client.get_bot(meeting.bot_id)
+    except AttendeeError:
+        return False
+    return (bot or {}).get("transcription_state") == "in_progress"
+
+
 def summarize_meeting(meeting, client=None, claude=None):
     """Fetch the transcript and write the summary. Raises on retryable failure."""
     client = client or AttendeeClient()
+    if transcription_pending(meeting, client):
+        raise TranscriptNotReady()
     refresh_transcript(meeting, client)
     utterances = list(meeting.utterances.all())
     if not utterances:
@@ -90,6 +133,12 @@ def summarize_meeting(meeting, client=None, claude=None):
 def process_meeting(meeting, client=None, claude=None):
     try:
         summarize_meeting(meeting, client=client, claude=claude)
+    except TranscriptNotReady:
+        # Not a failure: look again shortly, without spending an attempt.
+        meeting.status = Meeting.Status.PROCESSING
+        meeting.status_detail = "Danışıq mətnə çevrilir — bitən kimi xülasə hazırlanacaq"
+        meeting.next_attempt_at = timezone.now() + TRANSCRIPT_POLL
+        meeting.save(update_fields=["status", "status_detail", "next_attempt_at", "updated_at"])
     except summarizer.SummaryRefused as exc:
         meeting.status = Meeting.Status.FAILED
         meeting.status_detail = "Claude xülasəni rədd etdi"
@@ -191,6 +240,61 @@ def schedule_due(now=None, client=None, limit=50):
     )
     for meeting in due:
         schedule_bot(meeting, client=client, now=now)
+
+
+def _bot_start(bot, now):
+    """When a dashboard bot's meeting began: its join_at, else its first event, else now."""
+    for raw in [bot.get("join_at")] + [e.get("created_at") for e in (bot.get("events") or [])[:1]]:
+        when = parse_datetime(raw) if raw else None
+        if when is not None:
+            return when if timezone.is_aware(when) else when.replace(tzinfo=UTC)
+    return now
+
+
+def adopt_dashboard_bots(now=None, client=None):
+    """Pick up bots started by hand in the Attendee dashboard, so their calls get notes and mail too.
+
+    They carry no `meetbot_meeting` metadata and no webhook of ours: `reconcile_bots` follows
+    them by polling, and the summary goes to MEETBOT_FALLBACK_EMAILS.
+    """
+    conf = settings.MEETBOT
+    if not conf["ADOPT_DASHBOARD_BOTS"]:
+        return []
+    now = now or timezone.now()
+    client = client or AttendeeClient()
+    bots = client.list_bots(states=LIVE_BOT_STATES)
+    known = set(Meeting.objects.filter(bot_id__in=[b.get("id") for b in bots if b.get("id")]).values_list("bot_id", flat=True))
+    adopted = []
+    for bot in bots:
+        bot_id = bot.get("id")
+        if not bot_id or bot_id in known:
+            continue
+        if (bot.get("metadata") or {}).get("meetbot_meeting"):
+            continue  # one of ours whose row is being written right now
+        url = (bot.get("meeting_url") or "").strip()
+        start = _bot_start(bot, now)
+        meeting = Meeting(
+            dedup_key=hashlib.sha256(f"attendee-bot|{bot_id}".encode()).hexdigest(),
+            source=Meeting.Source.ATTENDEE,
+            client=conf["DASHBOARD_CLIENT"],
+            title="Meeting (Attendee dashboard)",
+            meeting_url=normalize_meet_url(url) if url.startswith("https://meet.google.com/") else url[:500],
+            start=start,
+            recipients=list(conf["FALLBACK_EMAILS"]),
+            bot_id=bot_id,
+            status=Meeting.Status.SCHEDULED,
+        )
+        events = bot.get("events") or []
+        last = events[-1] if events else {}
+        apply_bot_state(meeting, bot.get("state", ""), last.get("type", ""), last.get("sub_type", ""), at=now, save=False)
+        try:
+            with transaction.atomic():
+                meeting.save()
+        except IntegrityError:
+            continue  # adopted by another worker a moment ago
+        logger.info("Adopted Attendee dashboard bot %s (%s) as meeting %s", bot_id, url, meeting.uid)
+        adopted.append(meeting)
+    return adopted
 
 
 def queue_resummarize(meeting, instructions=None):

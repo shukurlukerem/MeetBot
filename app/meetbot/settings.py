@@ -186,8 +186,13 @@ MEETBOT = {
         # which cannot send emoji.
         "Hi, this is SABAH Notetaker. I am transcribing this meeting so everyone gets written notes afterwards.",
     ),
+    # whisper (our own STT service, ../stt — open-source Whisper, az/ru/en code-switching) |
     # gladia | elevenlabs | openai | deepgram | captions (Google Meet's own captions, one language only)
-    "TRANSCRIPTION_PROVIDER": env("MEETBOT_TRANSCRIPTION_PROVIDER", "gladia").strip().lower(),
+    "TRANSCRIPTION_PROVIDER": env("MEETBOT_TRANSCRIPTION_PROVIDER", "whisper").strip().lower(),
+    # Self-hosted STT (provider "whisper"): Attendee calls it with this bearer token.
+    "STT_TOKEN": env("STT_TOKEN"),
+    # Names and jargon the STT should favour; "" = the service's own STT_HOTWORDS.
+    "STT_HOTWORDS": env("MEETBOT_STT_HOTWORDS"),
     # Languages spoken in meetings (ISO 639-1); people may switch between them mid-meeting.
     "LANGUAGES": env_list("MEETBOT_LANGUAGES", "az,ru,en"),
     "CAPTION_LANGUAGE": env("MEETBOT_CAPTION_LANGUAGE", "az-AZ"),
@@ -217,8 +222,17 @@ MEETBOT = {
     # Display name + the SES-verified sender address.
     "EMAIL_FROM": env("MEETBOT_EMAIL_FROM") or f"SABAH Meetbot <{SES_DEFAULT_EMAIL}>",
     "EMAIL_ALLOWED_DOMAINS": [d.lower() for d in env_list("MEETBOT_EMAIL_ALLOWED_DOMAINS")],
+    # Who gets the notes of a meeting nobody else is known for (a bot started from the Attendee
+    # dashboard, or added without recipients). Like `recipients`, not limited by the domains above.
+    "FALLBACK_EMAILS": [e.lower() for e in env_list("MEETBOT_FALLBACK_EMAILS")],
+    # Bots started by hand in the Attendee dashboard are picked up, summarised and mailed too.
+    "ADOPT_DASHBOARD_BOTS": env_bool("MEETBOT_ADOPT_DASHBOARD_BOTS", True),
+    # Which SABAH.OS environment's «Meeting notes» page shows those meetings ("" = none).
+    "DASHBOARD_CLIENT": env("MEETBOT_DASHBOARD_CLIENT", "").strip().lower(),
     "RESULT_WEBHOOK_URL": env("MEETBOT_RESULT_WEBHOOK_URL"),
     "RESULT_WEBHOOK_SECRET": env("MEETBOT_RESULT_WEBHOOK_SECRET"),
     # Worker
     "MAX_ATTEMPTS": env_int("MEETBOT_MAX_ATTEMPTS", 5),
+    # After the call, wait at most this long for speech-to-text to finish before summarising what is there.
+    "TRANSCRIPT_WAIT_MINUTES": env_int("MEETBOT_TRANSCRIPT_WAIT_MINUTES", 60),
 }

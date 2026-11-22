@@ -57,6 +57,57 @@ class ApiTests(TestCase):
         self.assertEqual(body["bot"]["id"], "bot_1")
         self.assertNotIn("join_at", client.created[0])
 
+    def test_list_for_one_person(self):
+        """SABAH.OS's «Meeting notes» page: only meetings that person was in, newest first, paged."""
+        now = timezone.now()
+        self.make_meeting(key="a", bot_id="b1", start=now - timedelta(days=3), title="Organiser",
+                          organizer_email="karam@sabahhub.com", source_event_ids=[])
+        self.make_meeting(key="b", bot_id="b2", start=now - timedelta(days=2), title="Invited",
+                          invitees=[{"email": "Karam@SabahHub.com", "name": "Karam"}], source_event_ids=[])
+        self.make_meeting(key="c", bot_id="b3", start=now - timedelta(days=1), title="Sent notes",
+                          recipients=["karam@sabahhub.com"], source_event_ids=[])
+        self.make_meeting(key="d", bot_id="b4", start=now - timedelta(hours=5), title="On my event", source_event_ids=[99])
+        self.make_meeting(key="e", bot_id="b5", start=now - timedelta(hours=1), title="Someone else's",
+                          organizer_email="leyla@sabahhub.com", source_event_ids=[5])
+
+        data = self.call("get", "/api/meetings/?for_email=karam@sabahhub.com&event_ids=99,100").json()
+        self.assertEqual([m["title"] for m in data["results"]], ["On my event", "Sent notes", "Invited", "Organiser"])
+        self.assertIsNone(data["next_offset"])
+
+        page1 = self.call("get", "/api/meetings/?for_email=karam@sabahhub.com&event_ids=99&limit=3").json()
+        self.assertEqual(page1["next_offset"], 3)
+        page2 = self.call("get", "/api/meetings/?for_email=karam@sabahhub.com&event_ids=99&limit=3&offset=3").json()
+        self.assertEqual([m["title"] for m in page2["results"]], ["Organiser"])
+
+        # Nobody → nothing (never "everything").
+        self.assertEqual(self.call("get", "/api/meetings/?for_email=&event_ids=").json()["results"], [])
+        self.assertEqual(self.call("get", "/api/meetings/?event_ids=x").status_code, 400)
+
+    def test_search_and_overview(self):
+        self.make_meeting(key="a", bot_id="b1", title="Büdcə", summary={"overview": "Budget for Q1"}, summary_markdown="# Büdcə\nQ1")
+        self.make_meeting(key="b", bot_id="b2", title="Sprint", summary_markdown="# Sprint\nmobile")
+        data = self.call("get", "/api/meetings/?q=mobile").json()
+        self.assertEqual([m["title"] for m in data["results"]], ["Sprint"])
+        data = self.call("get", "/api/meetings/?q=büdcə").json()
+        self.assertEqual(data["results"][0]["overview"], "Budget for Q1")
+
+    def test_join_at_for_upcoming_meeting(self):
+        start = timezone.now() + timedelta(hours=3)
+        meeting = self.make_meeting(status=Meeting.Status.PENDING, bot_id=None, bot_state="", start=start)
+        body = self.call("get", f"/api/meetings/{meeting.uid}/").json()
+        self.assertEqual(body["join_at"], (start - timedelta(seconds=settings.MEETBOT["JOIN_EARLY_SECONDS"])).isoformat())
+        meeting.status = Meeting.Status.DONE
+        meeting.save()
+        self.assertIsNone(self.call("get", f"/api/meetings/{meeting.uid}/").json()["join_at"])
+
+    def test_create_with_recipients(self):
+        client = FakeAttendee(bot_state="joining")
+        with mock.patch("meetings.scheduling.AttendeeClient", return_value=client):
+            body = self.call("post", "/api/meetings/", {"meeting_url": "https://meet.google.com/new-mtng-abc",
+                                                         "recipients": ["Me@Example.com", "me@example.com", "not-an-email"]}).json()
+        self.assertEqual(body["recipients"], ["me@example.com"])
+        self.assertEqual(self.call("post", "/api/meetings/", {"meeting_url": "https://meet.google.com/x", "recipients": "a@b.c"}).status_code, 400)
+
     def test_create_validates(self):
         self.assertEqual(self.call("post", "/api/meetings/", {"meeting_url": "https://zoom.us/j/1"}).status_code, 400)
         self.assertEqual(self.call("post", "/api/meetings/", {"meeting_url": "https://meet.google.com/a", "start": "2026-11-20T10:00:00"}).status_code, 400)
@@ -99,4 +150,4 @@ class ApiTests(TestCase):
         self.assertEqual(self.call("get", "/api/meetings/00000000-0000-0000-0000-000000000000/").status_code, 404)
 
     def test_healthz(self):
-        self.assertEqual(self.client.get("/healthz").json(), {"ok": True})
+        self.assertEqual(self.client.get("/healthz").json(), {"ok": True, "api": 3})

@@ -1,5 +1,19 @@
+from datetime import timedelta
+
+from django.conf import settings
+
+from .models import Meeting
+
+
 def _iso(value):
     return value.isoformat() if value else None
+
+
+def join_at(meeting):
+    """When the bot is due in the call (None once it is in, or over)."""
+    if meeting.status not in (Meeting.Status.PENDING, Meeting.Status.SCHEDULED) or meeting.joined_at:
+        return None
+    return meeting.start - timedelta(seconds=settings.MEETBOT["JOIN_EARLY_SECONDS"])
 
 
 def meeting_to_dict(meeting, include_summary=False):
@@ -13,10 +27,13 @@ def meeting_to_dict(meeting, include_summary=False):
         "end": _iso(meeting.end),
         "organizer": {"email": meeting.organizer_email, "name": meeting.organizer_name},
         "invitees": meeting.invitees,
+        "recipients": meeting.recipients,
         "participants": meeting.participants,
         "sabah_event_ids": meeting.source_event_ids,
         "status": meeting.status,
         "status_detail": meeting.status_detail,
+        "join_at": _iso(join_at(meeting)),
+        "overview": (meeting.summary or {}).get("overview", "") if isinstance(meeting.summary, dict) else "",
         "bot": {
             "id": meeting.bot_id,
             "state": meeting.bot_state,

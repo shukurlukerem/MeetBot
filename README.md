@@ -23,8 +23,12 @@ SABAH.OS inteqrasiyası, transkriptin saxlanması, Claude xülasəsi, e-poçt, A
              ▼                                      │
  ┌──────────────── Attendee engine ─────────────────┴───────────────┐
  │ attendee-worker-bot ×N  headless Chrome → Google Meet            │
- │   hər iştirakçının ayrıca səsi → Gladia (az/ru/en)               │
+ │   hər iştirakçının ayrıca səsi → stt (öz Whisper servisimiz)     │
  │ attendee-app ← attendee.sabahos.com · scheduler · …              │
+ └──────────────────────────────────────────────────────────────────┘
+ ┌──────────────── stt (./stt, daxili) ─────────────────────────────┐
+ │ faster-whisper large-v3 (+ az fine-tune) · dil: az/ru/en, cümlə  │
+ │ səviyyəsində keçid · CPU və ya NVIDIA GPU                        │
  └──────────────────────────────────────────────────────────────────┘
    postgres · redis · seaweedfs (daxili S3) — hamısı bir docker compose-da
 ```
@@ -40,11 +44,14 @@ SABAH.OS inteqrasiyası, transkriptin saxlanması, Claude xülasəsi, e-poçt, A
    Bir neçə üzvün calendar-ındakı eyni görüş birləşdirilir və ona **bir bot** gedir.
 3. **Dev/prod ayrılığı.** Hər SABAH.OS mühiti öz tokeni ilə gəlir (`MEETBOT_TOKEN_PROD`, `MEETBOT_TOKEN_DEV`) və yalnız öz görüşlərini görür.
    Dev-dən gedən e-poçtun mövzusunda `[dev]` yazılır.
-4. **Transkripsiya.** Bot Meet-də **hər iştirakçının səsini ayrıca** götürüb Gladia-ya göndərir. Gladia yalnız `az`, `ru`, `en`
-   arasında tanıyır və danışan dil dəyişəndə özü də keçir. Danışanın adı Meet-dən gəlir.
+4. **Transkripsiya.** Bot Meet-də **hər iştirakçının səsini ayrıca** götürüb öz STT servisimizə (`./stt`, açıq mənbəli Whisper) göndərir.
+   Servis dili yalnız `az`, `ru`, `en` arasında seçir (Türkcə kimi tanınan Azərbaycan dili `az` sayılır), danışan cümlənin
+   ortasında dili dəyişəndə həmin cümləni öz dilində yenidən yazır. Danışanın adı Meet-dən gəlir. Meet altyazıları istifadə olunmur.
 5. **Xülasə.** Görüş bitəndə transkript Claude-a gedir. Claude ingiliscə qeydlər yazır: qısa xülasə, əsas məqamlar, qərarlar,
    tapşırıqlar (kim, nə vaxta), açıq suallar, kim nə dedi. Qeydlər təşkilatçıya AWS SES ilə e-poçtla gedir
-   və SABAH.OS-da tədbirin popup-ında "Show notes" ilə görünür.
+   və SABAH.OS-da tədbirin popup-ında və **«Meeting notes»** səhifəsində (`/meeting-notes`) görünür.
+6. **Əl ilə əlavə.** Admin paneldə **Add meeting** (Meet linki, vaxt, xülasə kimə getsin) və ya Attendee dashboard-dan başladılan
+   bot — hər ikisi xülasə olunur və e-poçtla gedir.
 
 ---
 
@@ -114,7 +121,7 @@ Bunlar serverdə `bootstrap.sh` tərəfindən avtomatik doldurulur, çünki Atte
 rsync -av --exclude attendee-engine meetbot/ server:/opt/meetbot/
 ssh server && cd /opt/meetbot
 
-nano .env                    # GLADIA_API_KEY
+nano .env                    # MEETBOT_FALLBACK_EMAILS və s. (STT açarsızdır)
 make setup                   # = ./scripts/bootstrap.sh
 make superuser               # meetbot.sabahos.com/admin/ üçün login
 
@@ -129,16 +136,28 @@ sudo certbot --nginx -d meetbot.sabahos.com -d attendee.sabahos.com
 - Attendee-ni sabit commit-də yükləyir və image-ləri qurur. İlk build 5–10 dəqiqə çəkir.
 - Postgres, Redis və SeaweedFS-i qaldırır, migration-ları işlədir.
 - Attendee-də admin hesabını, API açarını və webhook sirrini yaradıb `.env`-ə yazır.
-- `GLADIA_API_KEY`-i Attendee-nin şifrələnmiş credentials-ına yazır. Dashboard-da əl ilə daxil etmək lazım deyil.
-- Bütün stack-i işə salır.
+- `STT_TOKEN`-i yaradır (Attendee → stt sorğusu üçün); bulud STT açarı varsa onu Attendee-nin şifrələnmiş credentials-ına yazır.
+- Bütün stack-i işə salır (o cümlədən `stt` — ilk start modeli yükləyir).
 
-`GLADIA_API_KEY`-i sonradan əlavə etsəniz və ya dəyişsəniz: `make stt-keys`.
+Bulud STT açarını sonradan əlavə etsəniz və ya dəyişsəniz: `make stt-keys`.
+
+### Yeniləmə (artıq quraşdırılıb)
+
+```bash
+cd /opt/meetbot && git pull
+./scripts/bootstrap.sh       # STT_TOKEN kimi yeni sirləri .env-ə əlavə edir, image-ləri qurur
+docker compose up -d --build # yeni servislər: stt, attendee-worker-transcription
+curl -s https://meetbot.sabahos.com/healthz      # {"ok": true, "api": 3}
+```
+
+`"api": 3` görünmürsə server köhnə build-dir: SABAH.OS-un Notetaker düyməsi `/api/events/sync/`-ə gedir və rədd olunur
+(bot heç vaxt planlaşdırılmır). SABAH.OS indi bunu tədbirin popup-ında "needs an update by an admin" kimi göstərir.
 
 Yoxlama:
 
 ```bash
 make ps
-curl -s https://meetbot.sabahos.com/healthz     # {"ok": true}
+curl -s https://meetbot.sabahos.com/healthz     # {"ok": true, "api": 3}
 make logs
 ```
 
@@ -162,7 +181,8 @@ MEETBOT_API_URL=https://meetbot.sabahos.com
 MEETBOT_API_TOKEN=<MEETBOT_TOKEN_DEV>
 ```
 
-Backend-də `python manage.py migrate` (`calendars/0004`) işləməli, Celery worker və beat qalxmalıdır.
+Hər backend-in `MEETBOT_API_TOKEN`-i meetbot `.env`-indəki uyğun `MEETBOT_TOKEN_<ENV>` ilə **eyni** olmalıdır,
+əks halda meetbot 401 qaytarır. Backend-də `python manage.py migrate` (`calendars/0004`) işləməli, Celery worker və beat qalxmalıdır.
 Bunlar olmasa düymə görünmür (`/calendar/events/meet-status/` → `notetaker_available: false`).
 
 Cloudflare-də **Bot Fight Mode** açıqdırsa, backend-in serverdən göndərdiyi sorğular challenge-ə düşə bilər.
@@ -210,15 +230,56 @@ Yoxlama: `make sync-now`. Logda `calendar sync` xətası olmamalıdır.
 
 ## 5. Dillər və transkripsiya
 
+### Öz STT servisimiz (default: `MEETBOT_TRANSCRIPTION_PROVIDER=whisper`)
+
+`./stt` — açıq mənbəli **Whisper** modelləri [faster-whisper](https://github.com/SYSTRAN/faster-whisper) (CTranslate2) ilə.
+Attendee-nin `custom_async_v2` provayderi hər iştirakçının hər danışıq parçasını (MP3) `http://stt:8000/transcribe`-a göndərir.
+Bulud açarı lazım deyil, səs serverdən çıxmır.
+
+Qarışıq az/ru/en danışıq üçün nə edir (`stt/transcribe.py`):
+
+1. **Dil yalnız görüşün dilləri arasında seçilir** (`MEETBOT_LANGUAGES=az,ru,en`). Whisper-in ən çox etdiyi səhv —
+   Azərbaycan dilini Türkcə tanıyıb türk yazılışı ilə yazmaq — aradan qalxır: `tr` ehtimalı `az`-a əlavə olunur.
+2. **Qısa parçalar** (< 4 s) görüşün indiyə qədərki dil qarışığına söykənir (hər görüş üçün ayrıca yaddaş).
+3. **Cümlə səviyyəsində keçid:** ilk keçiddən sonra uzun hər cümlənin dili yenidən yoxlanır; başqa dil aydın qalib gəlirsə,
+   həmin cümlə öz dilində yenidən yazılır (məs. az danışığın ortasındakı rusca cümlə Kiril hərfləri ilə, tərcüməsiz).
+4. Cümlə daxilindəki tək sözlər (`deadline-ı`, `task-lar`) qarışıq dilli prompt və `STT_HOTWORDS` ilə yönləndirilir.
+5. Whisper-in səssizlikdə uydurduğu ifadələr ("Продолжение следует…", subtitr kreditləri) atılır.
+
+**Model:** default `large-v3`. Azərbaycan dili üçün ayrıca fine-tune qoşmaq olar — açıq mənbəli
+[`LocalDoc/azerbaijani-whisper-turbo`](https://huggingface.co/LocalDoc/azerbaijani-whisper-turbo) (Apache-2.0; FLEURS-da WER ~13%,
+stok large-v3-də ~21%). Bir dəfə çevirin və `.env`-ə yazın:
+
+```bash
+make stt-convert MODEL=LocalDoc/azerbaijani-whisper-turbo
+# .env:  STT_MODEL_AZ=/models/ct2/azerbaijani-whisper-turbo
+docker compose up -d stt
+```
+
+Onda `az` parçaları fine-tune ilə, `ru`/`en` parçaları və dil seçimi `large-v3` ilə gedir. Fine-tune yüklənməsə servis özü `STT_MODEL`-ə qayıdır.
+
+**Server:** CPU-da `large-v3` təxminən real vaxt sürətindədir (1 saatlıq danışıq ≈ 1 saat), ona görə transkript görüşdən sonra
+bir müddət tamamlanır — meetbot STT bitənə qədər gözləyir (`MEETBOT_TRANSCRIPT_WAIT_MINUTES`, default 60), sonra xülasə edir.
+CPU-da daha sürətli: `STT_MODEL=large-v3-turbo`. NVIDIA GPU varsa (~15× real vaxt):
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d --build stt
+```
+
+İlk start modeli (`large-v3` ≈ 3 GB) `stt-models` volume-una yükləyir. Log: `make stt-logs`. Testlər: `make test-stt`.
+
+### Digər provayderlər
+
 | `MEETBOT_TRANSCRIPTION_PROVIDER` | Qarışıq az/ru/en | Qeyd |
 |---|---|---|
-| **`gladia`** (default) | ✅ dillər `MEETBOT_LANGUAGES=az,ru,en` ilə məhdudlaşdırılır, code-switching açıqdır | Tövsiyə olunur. Açar: `GLADIA_API_KEY` |
-| `elevenlabs` | ✅ dil hər parçada avtomatik tanınır (Scribe v2) | Alternativ. Açar: `ELEVENLABS_API_KEY` |
-| `openai` | ⚠️ avtomatik tanıyır, amma bəzən dili səhv seçir | Ən ucuzudur. Açar: `OPENAI_API_KEY` |
+| **`whisper`** (default) | ✅ yuxarıdakı kimi | Öz serverimizdə, açarsız |
+| `gladia` | ✅ dillər məhdudlaşdırılır, code-switching açıqdır | Bulud, pullu. Açar: `GLADIA_API_KEY` |
+| `elevenlabs` | ✅ dil hər parçada avtomatik tanınır (Scribe v2) | Bulud. Açar: `ELEVENLABS_API_KEY` |
+| `openai` | ⚠️ avtomatik tanıyır, amma bəzən dili səhv seçir | Bulud. Açar: `OPENAI_API_KEY` |
 | `deepgram` | ❌ Azərbaycan dilini dəstəkləmir | Yalnız ru/en görüşlər üçün |
-| `captions` | ❌ bütün görüş üçün bir dil (`MEETBOT_CAPTION_LANGUAGE`) | Pulsuzdur, Meet-in öz altyazıları |
+| `captions` | ❌ bütün görüş üçün bir dil (`MEETBOT_CAPTION_LANGUAGE`) | Meet altyazıları — qarışıq danışıqda çox zəifdir |
 
-Provayderi dəyişmək üçün `.env`-də dəyəri və açarı yazın, sonra `make stt-keys && make restart`.
+Bulud provayderinə keçmək üçün `.env`-də dəyəri və açarı yazın, sonra `make stt-keys && make restart`.
 
 Claude transkriptin qarışıq dildə olduğunu bilir: mətni ingiliscə yazır, Kiril yazılan adları latınca verir,
 məhsul və layihə adlarını olduğu kimi saxlayır. Xülasənin dilini `MEETBOT_SUMMARY_LANGUAGE` ilə dəyişmək olar (`en | az | ru | tr`).
@@ -260,14 +321,23 @@ Google Calendar-dan import edilmiş tədbirdə də düyməni açmaq olar. Onun M
   göndərən `SABAH Meetbot <no-reply@sabahhub.com>`. Mövzu `Meeting notes: <title> (<date>)`-dir. Məktub HTML və mətn variantında olur
   və tam transkriptə link verir. Kimə gedəcəyini `MEETBOT_EMAIL_TO` təyin edir: `organizer` (default), `invitees` (bütün iştirakçılar) və ya `none`.
   `MEETBOT_EMAIL_ALLOWED_DOMAINS=sabahhub.com` daxili qeydlərin kənar qonaqlara getməsinin qarşısını alır.
-- **SABAH.OS** — tədbirin popup-ında botun statusu görünür: "will join", "in the meeting", "notes are ready".
-  Görüş bitəndən sonra "Show notes" ilə qeydlər açılır. Bunu yalnız görüşün iştirakçıları görür.
+  Görüşün öz alıcıları (`recipients` — admin formasında və ya API-də yazılan ünvanlar) domen məhdudiyyətinə düşmür.
+  Heç kim məlum deyilsə (məs. Attendee dashboard-dan başladılan bot) qeydlər `MEETBOT_FALLBACK_EMAILS`-ə gedir.
+  Göndərilə bilməyəndə səbəb görüşün `status_detail` / `last_error`-unda görünür (əvvəllər səssiz keçirdi).
+- **SABAH.OS** — tədbirin popup-ında botun statusu görünür: "joins at 14:59", "in the meeting", "notes are ready".
+  Görüş bitəndən sonra "Show notes" ilə qeydlər açılır. Bütün qeydlər **«Meeting notes»** səhifəsindədir (`/meeting-notes`):
+  axtarış, qeydlər, transkript. Hər kəs yalnız iştirak etdiyi (təşkilatçı, dəvətli, alıcı, və ya tədbiri olan) görüşləri görür.
 - **Admin panel** `https://meetbot.sabahos.com/admin/`: bütün mühitlərin görüşləri (`client` sütunu: prod/dev), status, xülasə, tam transkript.
-  Buradan "Xülasəni yenidən hazırla" və "Botu dayandır" əmrləri də işləyir.
+  **Add meeting**: Meet linki + vaxt (boş = indi) + xülasə kimə getsin (default: sizin admin e-poçtunuz) + hansı SABAH.OS
+  mühitinin «Meeting notes» səhifəsində görünsün. Əmrlər: "Xülasəni yenidən hazırla", "Xülasəni yenidən e-poçtla göndər", "Botu dayandır".
+- **Attendee dashboard-dan başladılan botlar** (`attendee.sabahos.com`) worker tərəfindən dəqiqədə bir götürülür
+  (`MEETBOT_ADOPT_DASHBOARD_BOTS=true`), sonu izlənir, xülasə olunur, `MEETBOT_FALLBACK_EMAILS`-ə göndərilir və
+  `MEETBOT_DASHBOARD_CLIENT` mühitinin «Meeting notes» səhifəsində görünür. Amma onların transkripsiyasını dashboard-dakı
+  seçim təyin edir — keyfiyyət üçün botu admin paneldəki **Add meeting** ilə əlavə edin.
 - **Webhook.** `MEETBOT_RESULT_WEBHOOK_URL` göstərilsə, hər hazır xülasə JSON kimi POST olunur.
   Başlıq `X-Meetbot-Signature: sha256=<HMAC(MEETBOT_RESULT_WEBHOOK_SECRET, body)>`-dir.
 
-Statuslar: `pending` → `scheduled` → `in_meeting` → `processing` → `summarizing` → `done`.
+Statuslar: `pending` → `scheduled` → `in_meeting` → `processing` (STT bitənə qədər gözləyir) → `summarizing` → `done`.
 Bunlardan başqa: `no_transcript`, `cancelled`, `failed` (səbəb `last_error`-dadır). Claude xətası olanda sistem 5 dəfəyə qədər özü təkrar cəhd edir.
 
 ## 9. API

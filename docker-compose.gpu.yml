@@ -1,0 +1,20 @@
+# NVIDIA GPU for the stt service (needs the NVIDIA Container Toolkit on the host):
+#   docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d --build stt
+# large-v3 then runs ~15x faster than real time instead of ~1x on CPU.
+services:
+  stt:
+    build:
+      context: ./stt
+      args:
+        GPU: "1"
+    image: sabah-meetbot/stt:gpu
+    environment:
+      STT_DEVICE: cuda
+      STT_CONCURRENCY: ${STT_CONCURRENCY:-2}
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]

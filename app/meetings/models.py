@@ -20,7 +20,8 @@ class Meeting(models.Model):
     class Source(models.TextChoices):
         CALENDAR = "calendar", "SABAH.OS calendar (DB pull)"
         EVENT = "event", "SABAH.OS event toggle"
-        MANUAL = "manual", "API ilə əl ilə"
+        MANUAL = "manual", "Admin / API ilə əl ilə"
+        ATTENDEE = "attendee", "Attendee dashboard-dan"
 
     # States in which the bot can still be stopped / its meeting is not over.
     ACTIVE_STATUSES = (Status.PENDING, Status.SCHEDULED, Status.IN_MEETING)
@@ -43,6 +44,9 @@ class Meeting(models.Model):
     organizer_email = models.EmailField(blank=True, default="")
     organizer_name = models.CharField(max_length=200, blank=True, default="")
     invitees = models.JSONField(default=list, blank=True)  # [{"name", "email"}]
+    # Addresses that always get the notes, chosen by whoever added the bot (admin form / API);
+    # unlike invitees they are not limited to MEETBOT_EMAIL_ALLOWED_DOMAINS.
+    recipients = models.JSONField(default=list, blank=True)  # ["a@b.az", …]
     participants = models.JSONField(default=list, blank=True)  # seen in the call: [{"name", "uuid", "is_host"}]
 
     status = models.CharField(max_length=20, choices=Status.choices, default=Status.PENDING, db_index=True)

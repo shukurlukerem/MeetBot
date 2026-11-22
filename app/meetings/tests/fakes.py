@@ -7,7 +7,7 @@ from meetings.attendee import AttendeeError
 class FakeAttendee:
     """Records calls; returns canned bots/transcripts."""
 
-    def __init__(self, transcript=None, fail_create=None, bot_state="scheduled", bots=None):
+    def __init__(self, transcript=None, fail_create=None, bot_state="scheduled", bots=None, live_bots=None):
         self.created = []
         self.deleted = []
         self.left = []
@@ -16,6 +16,8 @@ class FakeAttendee:
         self.bot_state = bot_state
         self.bots = bots or {}
         self.dedup_results = []
+        self.live_bots = live_bots or []
+        self.listed_states = None
         self._n = 0
 
     def create_bot(self, payload):
@@ -32,6 +34,10 @@ class FakeAttendee:
         if bot_id not in self.bots:
             raise AttendeeError("not found", 404, "")
         return self.bots[bot_id]
+
+    def list_bots(self, states=None):
+        self.listed_states = states
+        return list(self.live_bots)
 
     def delete_bot(self, bot_id):
         self.deleted.append(bot_id)

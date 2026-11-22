@@ -256,3 +256,126 @@ class SchemaTests(TestCase):
     def test_fake_summary_matches_schema_keys(self):
         self.assertEqual(sorted(SUMMARY), sorted(SUMMARY_SCHEMA["required"]))
         json.dumps(SUMMARY_SCHEMA)  # serialisable for the API
+
+
+@meetbot(EMAIL_TO="organizer", EMAIL_ALLOWED_DOMAINS=["sabahhub.com"], FALLBACK_EMAILS=[], TRANSCRIPT_WAIT_MINUTES=60)
+@override_settings(SES_SMTP_HOST="email-smtp.eu-central-1.amazonaws.com", SES_KEY_ID="AKIA-test", SES_ACCESS_SECRET="secret-test")
+class DeliveryAndWaitTests(TestCase):
+    """Round 4: the notes must reach someone, and only once speech-to-text has finished."""
+
+    def setUp(self):
+        FakeSMTP.sent = []
+        patcher = mock.patch("meetings.mailer.smtplib.SMTP", FakeSMTP)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def make(self, **kw):
+        defaults = {"dedup_key": kw.pop("key", "k"), "title": "Görüş", "meeting_url": "https://meet.google.com/abc-defg-hij",
+                    "start": timezone.now() - timedelta(hours=1), "status": Meeting.Status.PROCESSING, "bot_id": "bot_1",
+                    "bot_state": "ended", "left_at": timezone.now() - timedelta(minutes=2)}
+        defaults.update(kw)
+        return Meeting.objects.create(**defaults)
+
+    def test_waits_while_attendee_is_still_transcribing(self):
+        meeting = self.make(organizer_email="karam@sabahhub.com")
+        busy = FakeAttendee(transcript=TRANSCRIPT, bots={"bot_1": {"id": "bot_1", "state": "ended", "transcription_state": "in_progress"}})
+        claude = FakeClaude()
+        pipeline.process_due_meetings(client=busy, claude=claude)
+        meeting.refresh_from_db()
+        self.assertEqual(meeting.status, Meeting.Status.PROCESSING)
+        self.assertEqual(meeting.attempts, 0)  # waiting is not a failed attempt
+        self.assertGreater(meeting.next_attempt_at, timezone.now())
+        self.assertEqual(claude.calls, [])
+
+        done = FakeAttendee(transcript=TRANSCRIPT, bots={"bot_1": {"id": "bot_1", "state": "ended", "transcription_state": "complete"}})
+        pipeline.process_due_meetings(now=timezone.now() + timedelta(minutes=1), client=done, claude=claude)
+        meeting.refresh_from_db()
+        self.assertEqual(meeting.status, Meeting.Status.DONE)
+        self.assertEqual(len(FakeSMTP.sent), 1)
+
+    def test_stops_waiting_after_the_limit(self):
+        meeting = self.make(organizer_email="karam@sabahhub.com", left_at=timezone.now() - timedelta(minutes=61))
+        busy = FakeAttendee(transcript=TRANSCRIPT, bots={"bot_1": {"id": "bot_1", "state": "ended", "transcription_state": "in_progress"}})
+        pipeline.process_due_meetings(client=busy, claude=FakeClaude())
+        meeting.refresh_from_db()
+        self.assertEqual(meeting.status, Meeting.Status.DONE)
+
+    def test_hand_picked_recipients_are_not_limited_to_company_domains(self):
+        meeting = self.make(organizer_email="karam@sabahhub.com", recipients=["me@gmail.com"],
+                            invitees=[{"email": "guest@client.com"}])
+        self.assertEqual(email_recipients(meeting), ["karam@sabahhub.com", "me@gmail.com"])
+
+    @meetbot(EMAIL_TO="organizer", EMAIL_ALLOWED_DOMAINS=["sabahhub.com"], FALLBACK_EMAILS=["admin@sabahhub.com"])
+    def test_fallback_only_when_nobody_else(self):
+        self.assertEqual(email_recipients(self.make(key="a")), ["admin@sabahhub.com"])
+        self.assertEqual(email_recipients(self.make(key="b", bot_id="bot_2", organizer_email="karam@sabahhub.com")), ["karam@sabahhub.com"])
+
+    def test_nobody_to_mail_is_reported_not_swallowed(self):
+        meeting = self.make()  # an ad-hoc bot: no organiser, no recipients, no fallback
+        pipeline.process_due_meetings(client=FakeAttendee(transcript=TRANSCRIPT), claude=FakeClaude())
+        meeting.refresh_from_db()
+        self.assertEqual(meeting.status, Meeting.Status.DONE)
+        self.assertIn("email: no one to email", meeting.last_error)
+        self.assertIn("e-poçt göndərilmədi", meeting.status_detail)
+        self.assertEqual(FakeSMTP.sent, [])
+
+    @meetbot(EMAIL_TO="none", FALLBACK_EMAILS=[])
+    def test_mail_switched_off_is_silent(self):
+        meeting = self.make()
+        pipeline.process_due_meetings(client=FakeAttendee(transcript=TRANSCRIPT), claude=FakeClaude())
+        meeting.refresh_from_db()
+        self.assertEqual(meeting.last_error, "")
+
+    def test_resend_after_adding_recipients(self):
+        from meetings.delivery import resend_email
+
+        meeting = self.make(status=Meeting.Status.DONE, summary=SUMMARY, summary_markdown="# Weekly planning\n",
+                            status_detail="Xülasə hazırdır, amma e-poçt göndərilmədi")
+        meeting.recipients = ["leyla@sabahhub.com"]
+        self.assertEqual(resend_email(meeting), 1)
+        self.assertEqual(FakeSMTP.sent[0]["to"], ["leyla@sabahhub.com"])
+        self.assertEqual(meeting.status_detail, "")
+
+
+@meetbot(ADOPT_DASHBOARD_BOTS=True, DASHBOARD_CLIENT="prod", FALLBACK_EMAILS=["admin@sabahhub.com"])
+class AdoptDashboardBotTests(TestCase):
+    """Bots started by hand in the Attendee dashboard used to be invisible: no notes, no mail."""
+
+    def bot(self, bot_id, state="joined_recording", metadata=None, join_at=None):
+        return {"id": bot_id, "meeting_url": "https://meet.google.com/abc-defg-hij?authuser=0", "state": state,
+                "metadata": metadata, "join_at": join_at,
+                "events": [{"type": "join_requested", "created_at": "2026-11-22T10:00:00Z"}, {"type": "bot_joined_meeting"}]}
+
+    def test_dashboard_bot_becomes_a_meeting(self):
+        client = FakeAttendee(live_bots=[self.bot("bot_d1"), self.bot("bot_ours", metadata={"meetbot_meeting": "x"})])
+        adopted = pipeline.adopt_dashboard_bots(client=client)
+        self.assertEqual(len(adopted), 1)
+        meeting = Meeting.objects.get(bot_id="bot_d1")
+        self.assertEqual(meeting.source, Meeting.Source.ATTENDEE)
+        self.assertEqual(meeting.status, Meeting.Status.IN_MEETING)
+        self.assertEqual(meeting.client, "prod")
+        self.assertEqual(meeting.recipients, ["admin@sabahhub.com"])
+        self.assertEqual(meeting.meeting_url, "https://meet.google.com/abc-defg-hij")
+        self.assertEqual(meeting.start.isoformat(), "2026-11-22T10:00:00+00:00")
+        self.assertIn("joined_recording", client.listed_states)
+        self.assertNotIn("ended", client.listed_states)
+
+        # Idempotent: the next pass knows it.
+        self.assertEqual(pipeline.adopt_dashboard_bots(client=client), [])
+        self.assertEqual(Meeting.objects.count(), 1)
+
+    def test_then_followed_to_the_summary(self):
+        pipeline.adopt_dashboard_bots(client=FakeAttendee(live_bots=[self.bot("bot_d1", join_at="2026-11-22T09:59:00Z")]))
+        meeting = Meeting.objects.get(bot_id="bot_d1")
+        self.assertEqual(meeting.start.isoformat(), "2026-11-22T09:59:00+00:00")
+        Meeting.objects.filter(pk=meeting.pk).update(updated_at=timezone.now() - timedelta(minutes=10))
+        ended = FakeAttendee(bots={"bot_d1": {"id": "bot_d1", "state": "ended", "events": [{"type": "post_processing_completed"}]}})
+        pipeline.reconcile_bots(client=ended)
+        meeting.refresh_from_db()
+        self.assertEqual(meeting.status, Meeting.Status.PROCESSING)
+
+    @meetbot(ADOPT_DASHBOARD_BOTS=False)
+    def test_can_be_switched_off(self):
+        client = FakeAttendee(live_bots=[self.bot("bot_d1")])
+        self.assertEqual(pipeline.adopt_dashboard_bots(client=client), [])
+        self.assertIsNone(client.listed_states)

@@ -37,16 +37,28 @@ class ConfigurationError(Exception):
 ISO_639_3 = {"az": "aze", "ru": "rus", "en": "eng", "tr": "tur", "uk": "ukr", "ka": "kat", "de": "deu", "fr": "fra"}
 
 
-def transcription_settings(conf):
+def transcription_settings(conf, meeting=None):
     """Attendee `transcription_settings` for the configured provider.
 
     Every provider except `captions` gets each participant's own audio stream, so speaker
-    names stay exact; the provider's API key lives in Attendee (scripts/bootstrap_attendee.py).
+    names stay exact; a cloud provider's API key lives in Attendee (scripts/bootstrap_attendee.py).
     """
     if conf["TRANSCRIPTION_SETTINGS"]:
         return conf["TRANSCRIPTION_SETTINGS"]
     provider = conf["TRANSCRIPTION_PROVIDER"]
     languages = conf["LANGUAGES"]
+    if provider == "whisper":
+        # Our own STT service (../stt): Attendee posts each utterance to CUSTOM_ASYNC_TRANSCRIPTION_URL.
+        # `session` lets it learn which language this meeting is mostly held in (short clips lean on it).
+        form_data = {"languages": ",".join(languages)}
+        if meeting is not None:
+            form_data["session"] = str(meeting.uid)
+        if conf["STT_HOTWORDS"]:
+            form_data["hotwords"] = conf["STT_HOTWORDS"]
+        settings_ = {"form_data": form_data}
+        if conf["STT_TOKEN"]:
+            settings_["headers"] = {"Authorization": f"Bearer {conf['STT_TOKEN']}"}
+        return {"custom_async_v2": settings_}
     if provider == "gladia":
         # Restricting detection to our languages and allowing a switch per utterance is what makes
         # Azerbaijani/Russian/English meetings come out right.
@@ -96,7 +108,7 @@ def build_bot_payload(meeting, join_at=None, conf=None):
         # Attendee metadata values must be strings.
         "metadata": {"meetbot_meeting": str(meeting.uid)},
         "deduplication_key": meeting.dedup_key,
-        "transcription_settings": transcription_settings(conf),
+        "transcription_settings": transcription_settings(conf, meeting),
         "recording_settings": {"format": conf["RECORDING_FORMAT"]},
         "automatic_leave_settings": leave,
         "webhooks": [
@@ -311,10 +323,29 @@ def _upsert_calendar_meeting(cand):
     return meeting
 
 
+def clean_emails(values):
+    """Lower-cased, de-duplicated addresses that look like addresses, in the order given."""
+    seen, result = set(), []
+    for value in values or []:
+        email = (value or "").strip().lower()
+        if "@" in email and " " not in email and email not in seen:
+            seen.add(email)
+            result.append(email[:254])
+    return result
+
+
 def create_manual_meeting(
-    meeting_url, title="", start=None, end=None, invitees=None, organizer_email="", client=None, client_name=""
+    meeting_url,
+    title="",
+    start=None,
+    end=None,
+    invitees=None,
+    organizer_email="",
+    client=None,
+    client_name="",
+    recipients=None,
 ):
-    """Send the bot to any Meet link right away (or at `start`)."""
+    """Send the bot to any Meet link right away (or at `start`); `recipients` always get the notes."""
     now = timezone.now()
     start = start or now.replace(second=0, microsecond=0)
     key = make_dedup_key(meeting_url, start, client_name)
@@ -329,8 +360,14 @@ def create_manual_meeting(
             "end": end,
             "invitees": invitees or [],
             "organizer_email": organizer_email.lower(),
+            "recipients": clean_emails(recipients),
         },
     )
+    if not created and recipients:
+        merged = clean_emails(list(meeting.recipients or []) + list(recipients))
+        if merged != meeting.recipients:
+            meeting.recipients = merged
+            meeting.save(update_fields=["recipients", "updated_at"])
     if created or meeting.status == Meeting.Status.PENDING:
         schedule_bot(meeting, client=client, now=now)
     return meeting, created
